@@ -46,6 +46,17 @@ type Manifest struct {
 // is non-injective. Reused by prune safety and the cluster-scoped conflict guard.
 const OwnedByLabel = "dual-deployment-operator.cc.sap/owned-by"
 
+// SkipReconcileAnnotation, when set to SkipReconcileValue ("true") on a live target
+// object, exempts that resource from reconciliation: the operator does not re-apply
+// (server-side apply / drift-correct) and does not prune it, so a manual hotfix made
+// during an incident survives until the annotation is removed. The marker lives on the
+// live object, not in the rendered manifest or the CR spec.
+const SkipReconcileAnnotation = "dual-deployment-operator.cc.sap/skip-reconcile"
+
+// SkipReconcileValue is the only annotation value that activates the skip; any other
+// value (or absence) means the resource is reconciled normally.
+const SkipReconcileValue = "true"
+
 // OwnedByValue derives the stable, fixed-length ownership label value for a CR from
 // its namespace and name. The value is the first 16 hex chars (64 bits) of
 // sha256("<namespace>/<name>"): well under the 63-char label-value limit, injective
