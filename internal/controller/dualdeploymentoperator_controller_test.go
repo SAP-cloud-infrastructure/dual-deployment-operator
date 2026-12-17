@@ -958,6 +958,238 @@ var _ = Describe("DualDeploymentOperator controller", func() {
 			g.Expect(cond.ObservedGeneration).To(Equal(got.Generation))
 		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
 	})
+
+	// -----------------------------------------------------------------------
+	// reconcile-skip: drift-exemption via the skip-reconcile annotation.
+	// -----------------------------------------------------------------------
+
+	It("does not re-apply a skip-annotated resource, so a manual hotfix survives repeated reconciles", func() {
+		cr := newCR("test-skip-hotfix")
+		cr.Spec.ApplyOrder = "SeedFirst"
+
+		var applied []string
+		r := &DualDeploymentOperatorReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			SeedApplier: &recordingSSAApplier{
+				inner:   &deliver.SSAApplier{Client: k8sClient, FieldManager: FieldManagerName, Cluster: "seed"},
+				applied: &applied,
+			},
+			SourceDeps: source.Deps{ChartLoader: envtestFakeChartLoader{dir: demoChartDir}},
+			shootApplierFor: func(_ context.Context, _ *ddov1alpha1.DualDeploymentOperator) (deliver.Applier, error) {
+				return &deliver.SSAApplier{Client: k8sClient, FieldManager: FieldManagerName, Cluster: "shoot"}, nil
+			},
+		}
+		reconcileTwice(r, cr)
+
+		// The seed render applies ConfigMap/demo-addition with data.hello=world.
+		cmKey := client.ObjectKey{Namespace: crNamespace, Name: "demo-addition"}
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, cmKey, cm)).To(Succeed())
+		Expect(cm.Data["hello"]).To(Equal("world"))
+
+		// Operator hotfixes the live object AND annotates it skip-reconcile.
+		cm.Data["hello"] = "HOTFIX"
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[manifest.SkipReconcileAnnotation] = manifest.SkipReconcileValue
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		DeferCleanup(func() {
+			latest := &corev1.ConfigMap{}
+			if err := k8sClient.Get(ctx, cmKey, latest); client.IgnoreNotFound(err) != nil {
+				return
+			}
+			delete(latest.Annotations, manifest.SkipReconcileAnnotation)
+			Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+		})
+
+		// Reconcile several more times: the hotfix must stick and Apply must not be
+		// called for the skipped resource.
+		applied = nil
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}}
+		for range 3 {
+			_, err := r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+		}
+
+		Expect(applied).NotTo(ContainElement("demo-addition"),
+			"skip-annotated resource must never reach Apply")
+
+		got := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, cmKey, got)).To(Succeed())
+		Expect(got.Data["hello"]).To(Equal("HOTFIX"),
+			"manual hotfix to a DDO-owned field must survive repeated reconciles while skipped")
+	})
+
+	It("does not prune a skip-annotated resource even though it left the managed-applied set", func() {
+		cr := newCR("test-skip-noprune")
+		cr.Spec.ApplyOrder = "SeedFirst"
+		r := readyReconciler()
+		reconcileTwice(r, cr)
+
+		cmKey := client.ObjectKey{Namespace: crNamespace, Name: "demo-addition"}
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, cmKey, cm)).To(Succeed())
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[manifest.SkipReconcileAnnotation] = manifest.SkipReconcileValue
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		DeferCleanup(func() {
+			latest := &corev1.ConfigMap{}
+			if err := k8sClient.Get(ctx, cmKey, latest); client.IgnoreNotFound(err) != nil {
+				return
+			}
+			delete(latest.Annotations, manifest.SkipReconcileAnnotation)
+			Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+		})
+
+		// Reconcile again: the resource is now skip-exempt, so it is absent from the
+		// managed-applied set. Prune MUST treat it as present (managed ∪ skipped) and
+		// NOT delete it.
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}}
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Still live, and recorded in status as Skipped.
+		Consistently(func() error {
+			return k8sClient.Get(ctx, cmKey, &corev1.ConfigMap{})
+		}, 2*time.Second, 200*time.Millisecond).Should(Succeed(),
+			"skip-exempt resource must not be pruned")
+
+		got := &ddov1alpha1.DualDeploymentOperator{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cr), got)).To(Succeed())
+		var found *ddov1alpha1.ResourceStatus
+		for i := range got.Status.SeedResources {
+			if got.Status.SeedResources[i].Name == "demo-addition" {
+				found = &got.Status.SeedResources[i]
+			}
+		}
+		Expect(found).NotTo(BeNil(), "skip-exempt resource must remain in status inventory")
+		Expect(found.Health).To(Equal(ddov1alpha1.HealthSkipped))
+	})
+
+	It("surfaces skip via Ready=False/ResourcesSkipped and a ReconcileSkipped event", func() {
+		cr := newCR("test-skip-visibility")
+		cr.Spec.ApplyOrder = "SeedFirst"
+		fakeRecorder := events.NewFakeRecorder(10)
+		r := &DualDeploymentOperatorReconciler{
+			Client:   k8sClient,
+			Scheme:   k8sClient.Scheme(),
+			Recorder: fakeRecorder,
+			SeedApplier: &deliver.SSAApplier{
+				Client: k8sClient, FieldManager: FieldManagerName, Cluster: "seed",
+			},
+			SourceDeps: source.Deps{ChartLoader: envtestFakeChartLoader{dir: demoChartDir}},
+			shootApplierFor: func(_ context.Context, _ *ddov1alpha1.DualDeploymentOperator) (deliver.Applier, error) {
+				return &deliver.SSAApplier{Client: k8sClient, FieldManager: FieldManagerName, Cluster: "shoot"}, nil
+			},
+		}
+		reconcileTwice(r, cr)
+
+		cmKey := client.ObjectKey{Namespace: crNamespace, Name: "demo-addition"}
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, cmKey, cm)).To(Succeed())
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[manifest.SkipReconcileAnnotation] = manifest.SkipReconcileValue
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		DeferCleanup(func() {
+			latest := &corev1.ConfigMap{}
+			if err := k8sClient.Get(ctx, cmKey, latest); client.IgnoreNotFound(err) != nil {
+				return
+			}
+			delete(latest.Annotations, manifest.SkipReconcileAnnotation)
+			Expect(k8sClient.Update(ctx, latest)).To(Succeed())
+		})
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}}
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		got := &ddov1alpha1.DualDeploymentOperator{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cr), got)).To(Succeed())
+		cond := meta.FindStatusCondition(got.Status.Conditions, "Ready")
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal("ResourcesSkipped"))
+		Expect(fakeRecorder.Events).To(Receive(And(
+			ContainSubstring("ReconcileSkipped"),
+			ContainSubstring("demo-addition"),
+		)))
+	})
+
+	It("resumes SSA drift-correction cleanly once the skip annotation is removed", func() {
+		cr := newCR("test-unskip")
+		cr.Spec.ApplyOrder = "SeedFirst"
+		r := readyReconciler()
+		reconcileTwice(r, cr)
+
+		cmKey := client.ObjectKey{Namespace: crNamespace, Name: "demo-addition"}
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}}
+
+		// Skip + hotfix: the edit survives.
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, cmKey, cm)).To(Succeed())
+		cm.Data["hello"] = "HOTFIX"
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[manifest.SkipReconcileAnnotation] = manifest.SkipReconcileValue
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, cmKey, cm)).To(Succeed())
+		Expect(cm.Data["hello"]).To(Equal("HOTFIX"))
+
+		// Un-skip: remove the annotation and reconcile. SSA resumes and corrects the
+		// drift back to the rendered value, with no ownership conflict error.
+		delete(cm.Annotations, manifest.SkipReconcileAnnotation)
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			_, e := r.Reconcile(ctx, req)
+			g.Expect(e).NotTo(HaveOccurred())
+			got := &corev1.ConfigMap{}
+			g.Expect(k8sClient.Get(ctx, cmKey, got)).To(Succeed())
+			g.Expect(got.Data["hello"]).To(Equal("world"),
+				"drift-correction must resume and restore the rendered value after un-skip")
+		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
+	})
+
+	It("deletes a skip-exempt resource on CR teardown (skip is drift-exemption, not lifecycle-exemption)", func() {
+		cr := newCR("test-skip-delete")
+		cr.Spec.ApplyOrder = "SeedFirst"
+		r := readyReconciler()
+		reconcileTwice(r, cr)
+
+		cmKey := client.ObjectKey{Namespace: crNamespace, Name: "demo-addition"}
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, cmKey, cm)).To(Succeed())
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[manifest.SkipReconcileAnnotation] = manifest.SkipReconcileValue
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}}
+		// Reconcile once so the skip-exempt resource is recorded in status as Skipped.
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Delete the CR: teardown must still delete the skip-exempt resource.
+		Expect(k8sClient.Delete(ctx, cr)).To(Succeed())
+		Eventually(func(g Gomega) {
+			_, e := r.Reconcile(ctx, req)
+			g.Expect(e).NotTo(HaveOccurred())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, cmKey, &corev1.ConfigMap{}))).To(BeTrue())
+		}, 10*time.Second, 200*time.Millisecond).Should(Succeed(),
+			"skip-exempt resource must be deleted on CR teardown")
+	})
 })
 
 // recordingApplier records the order in which each cluster's Delete is invoked.
@@ -1002,6 +1234,28 @@ func (a *degradingApplier) Delete(ctx context.Context, m manifest.Manifest, owne
 }
 
 func (a *degradingApplier) Get(ctx context.Context, m manifest.Manifest) (*unstructured.Unstructured, error) {
+	return a.inner.Get(ctx, m)
+}
+
+// recordingSSAApplier wraps a real Applier and records the names of every resource
+// that reaches Apply. Used to assert that a skip-exempt resource is NOT re-applied
+// (its name must never appear in applied) while real Get/Delete behavior is preserved
+// so the reconcile and prune run against the envtest cluster normally.
+type recordingSSAApplier struct {
+	inner   deliver.Applier
+	applied *[]string
+}
+
+func (a *recordingSSAApplier) Apply(ctx context.Context, m manifest.Manifest, ownedBy string) (ddov1alpha1.ResourceStatus, error) {
+	*a.applied = append(*a.applied, m.Unstructured.GetName())
+	return a.inner.Apply(ctx, m, ownedBy)
+}
+
+func (a *recordingSSAApplier) Delete(ctx context.Context, m manifest.Manifest, ownedBy string) error {
+	return a.inner.Delete(ctx, m, ownedBy)
+}
+
+func (a *recordingSSAApplier) Get(ctx context.Context, m manifest.Manifest) (*unstructured.Unstructured, error) {
 	return a.inner.Get(ctx, m)
 }
 

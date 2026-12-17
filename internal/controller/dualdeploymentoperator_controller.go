@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -163,9 +164,27 @@ func (r *DualDeploymentOperatorReconciler) Reconcile(ctx context.Context, req ct
 		shootPhase = "clientFailed"
 	}
 
-	// 6. Sort each render by the fixed intra-render kind priority.
-	seedManifests = deliver.SortForApply(seedManifests)
-	shootManifests = deliver.SortForApply(shootManifests)
+	// 6. Partition each render into managed (applied this cycle) and skipped
+	// (drift-exempt via the skip-reconcile annotation), then sort the managed set by
+	// the fixed intra-render kind priority. Only the managed set is applied; the skipped
+	// set is folded into the prune "current" set (so skipped resources are never pruned)
+	// and recorded in status with Health=Skipped.
+	prevSeedResources := cr.Status.SeedResources
+	prevShootResources := cr.Status.ShootResources
+
+	seedManaged, seedPruneCurrent, seedSkipped := r.partitionRender(ctx, r.SeedApplier, seedManifests, prevSeedResources)
+
+	// The shoot render is only applied (and thus only partitioned) when the shoot
+	// client is ready. On credsNotReady/clientFailed the shoot render is deferred and
+	// its prior inventory is preserved verbatim, so partitioning it — which would issue
+	// live GETs against an unbuildable/unreachable shoot — is both pointless and unsafe.
+	shootManaged, shootPruneCurrent, shootSkipped := shootManifests, shootManifests, []ddov1alpha1.ResourceStatus(nil)
+	if shootPhase == "ready" {
+		shootManaged, shootPruneCurrent, shootSkipped = r.partitionRender(ctx, shootApplier, shootManifests, prevShootResources)
+	}
+
+	seedManifests = deliver.SortForApply(seedManaged)
+	shootManifests = deliver.SortForApply(shootManaged)
 
 	// 7. Derive the ownership value once; thread it through every apply call.
 	ownedBy := manifest.OwnedByValue(cr.Namespace, cr.Name)
@@ -176,9 +195,6 @@ func (r *DualDeploymentOperatorReconciler) Reconcile(ctx context.Context, req ct
 
 	shootFirst := cr.Spec.ApplyOrder != "SeedFirst"
 
-	prevSeedResources := cr.Status.SeedResources
-	prevShootResources := cr.Status.ShootResources
-
 	var applyErrs []error
 
 	applySeed := func() {
@@ -187,20 +203,41 @@ func (r *DualDeploymentOperatorReconciler) Reconcile(ctx context.Context, req ct
 		if err != nil {
 			applyErrs = append(applyErrs, err)
 		}
+		seedStatuses = append(seedStatuses, seedSkipped...)
+	}
+
+	applyShoot := func() {
+		var err error
+		shootStatuses, err = r.applyAll(ctx, "shoot", shootApplier, shootManifests, ownedBy)
+		if err != nil {
+			applyErrs = append(applyErrs, err)
+		}
+		shootStatuses = append(shootStatuses, shootSkipped...)
 	}
 
 	pruneSeed := func() error {
-		retained, err := r.prune(ctx, r.SeedApplier, prevSeedResources, seedManifests, cr, ownedBy)
+		retained, err := r.prune(ctx, r.SeedApplier, prevSeedResources, seedPruneCurrent, cr, ownedBy)
 		seedStatuses = append(seedStatuses, retained...)
 		logger.Info("Pruned orphans", "cluster", "seed", "retained", len(retained))
 		return err
 	}
 
 	pruneShoot := func() error {
-		retained, err := r.prune(ctx, shootApplier, prevShootResources, shootManifests, cr, ownedBy)
+		retained, err := r.prune(ctx, shootApplier, prevShootResources, shootPruneCurrent, cr, ownedBy)
 		shootStatuses = append(shootStatuses, retained...)
 		logger.Info("Pruned orphans", "cluster", "shoot", "retained", len(retained))
 		return err
+	}
+
+	// emitSkipEvent fires a ReconcileSkipped Event when any resources are skip-exempt
+	// this cycle. Called on every return path where applySeed (or applyShoot) may have
+	// run, so the suspension of drift-correction is visible in `kubectl describe`.
+	emitSkipEvent := func() {
+		if skipped := append(append([]ddov1alpha1.ResourceStatus{}, seedSkipped...), shootSkipped...); len(skipped) > 0 && r.Recorder != nil {
+			r.Recorder.Eventf(cr, nil, corev1.EventTypeNormal, "ReconcileSkipped", "SkipReconcile",
+				"%d resource(s) exempted from reconciliation via %s: %s",
+				len(skipped), manifest.SkipReconcileAnnotation, skippedResourceNames(skipped))
+		}
 	}
 
 	switch shootPhase {
@@ -215,6 +252,7 @@ func (r *DualDeploymentOperatorReconciler) Reconcile(ctx context.Context, req ct
 		}
 		r.setCondition(cr, "WaitingForShootCredentials",
 			"shoot token/CA not yet populated by Gardener; shoot render deferred", cr.Generation)
+		emitSkipEvent()
 		return r.finishNotReady(ctx, cr, seedOut, shootStatuses, 30*time.Second)
 
 	case "clientFailed":
@@ -228,16 +266,13 @@ func (r *DualDeploymentOperatorReconciler) Reconcile(ctx context.Context, req ct
 		}
 		r.setCondition(cr, "ShootApplyFailed",
 			fmt.Sprintf("shoot render could not be applied: %v", shootErr), cr.Generation)
+		emitSkipEvent()
 		return r.finishNotReady(ctx, cr, seedOut, shootStatuses, 0)
 	}
 
 	// shootPhase == "ready": apply the shoot render, then gate seed per applyOrder.
 	if shootFirst {
-		var shootErr error
-		shootStatuses, shootErr = r.applyAll(ctx, "shoot", shootApplier, shootManifests, ownedBy)
-		if shootErr != nil {
-			applyErrs = append(applyErrs, shootErr)
-		}
+		applyShoot()
 		if anyFailed(shootStatuses) {
 			reason := "ResourcesDegraded"
 			msg := "some shoot resources failed to apply; seed render deferred until shoot converges"
@@ -262,11 +297,7 @@ func (r *DualDeploymentOperatorReconciler) Reconcile(ctx context.Context, req ct
 		applySeed()
 	} else {
 		applySeed()
-		var shootErr error
-		shootStatuses, shootErr = r.applyAll(ctx, "shoot", shootApplier, shootManifests, ownedBy)
-		if shootErr != nil {
-			applyErrs = append(applyErrs, shootErr)
-		}
+		applyShoot()
 	}
 
 	// 8. Prune orphans in reverse of apply order, only for renders applied this cycle.
@@ -290,6 +321,8 @@ func (r *DualDeploymentOperatorReconciler) Reconcile(ctx context.Context, req ct
 	if err := r.Status().Update(ctx, cr); err != nil {
 		return ctrl.Result{}, err
 	}
+
+	emitSkipEvent()
 
 	if reconcileErr := kerrors.NewAggregate(append(applyErrs, pruneErr)); reconcileErr != nil {
 		return ctrl.Result{}, reconcileErr
@@ -572,22 +605,29 @@ func anyFailed(statuses []ddov1alpha1.ResourceStatus) bool {
 	return false
 }
 
-// allFailed reports whether every ResourceStatus in the slice has Health=Degraded
-// (i.e. zero of N applied successfully).
+// allFailed reports whether every *managed* (non-Skipped) ResourceStatus in the slice
+// has Health=Degraded (i.e. zero of N applied resources succeeded). Skipped entries are
+// excluded because they were not applied this cycle and must not suppress the
+// ShootApplyFailed signal when every applied resource failed.
 func allFailed(statuses []ddov1alpha1.ResourceStatus) bool {
-	if len(statuses) == 0 {
-		return false
-	}
+	managed := 0
 	for _, s := range statuses {
+		if s.Health == ddov1alpha1.HealthSkipped {
+			continue
+		}
+		managed++
 		if s.Health != ddov1alpha1.HealthDegraded {
 			return false
 		}
 	}
-	return true
+	return managed > 0
 }
 
 // computeConditions derives the Ready condition from the aggregated seed and shoot
-// resource statuses. Ready=True only when no resource is Degraded.
+// resource statuses. Precedence: Degraded → Skipped → Progressing → Healthy. Ready=True
+// only when no resource is Degraded, Skipped, Progressing, or Unknown. Skipped outranks
+// Progressing (a suspended drift-correction is a more notable state than convergence) but
+// is outranked by Degraded, so a real failure is never masked by an exemption.
 func computeConditions(seed, shoot []ddov1alpha1.ResourceStatus) metav1.Condition {
 	if anyFailed(seed) || anyFailed(shoot) {
 		return metav1.Condition{
@@ -595,6 +635,14 @@ func computeConditions(seed, shoot []ddov1alpha1.ResourceStatus) metav1.Conditio
 			Status:  metav1.ConditionFalse,
 			Reason:  "ResourcesDegraded",
 			Message: "one or more managed resources are in a Degraded state",
+		}
+	}
+	if anySkipped(seed) || anySkipped(shoot) {
+		return metav1.Condition{
+			Type:    "Ready",
+			Status:  metav1.ConditionFalse,
+			Reason:  "ResourcesSkipped",
+			Message: "one or more resources are exempted from reconciliation by the skip-reconcile annotation",
 		}
 	}
 	if anyProgressing(seed) || anyProgressing(shoot) {
@@ -613,6 +661,29 @@ func computeConditions(seed, shoot []ddov1alpha1.ResourceStatus) metav1.Conditio
 	}
 }
 
+// anySkipped reports whether any ResourceStatus in the slice has Health=Skipped.
+func anySkipped(statuses []ddov1alpha1.ResourceStatus) bool {
+	for _, s := range statuses {
+		if s.Health == ddov1alpha1.HealthSkipped {
+			return true
+		}
+	}
+	return false
+}
+
+// skippedResourceNames renders a compact "kind/namespace/name" list for an event note.
+func skippedResourceNames(statuses []ddov1alpha1.ResourceStatus) string {
+	names := make([]string, 0, len(statuses))
+	for _, s := range statuses {
+		if s.Namespace != "" {
+			names = append(names, s.Kind+"/"+s.Namespace+"/"+s.Name)
+		} else {
+			names = append(names, s.Kind+"/"+s.Name)
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
 func anyProgressing(statuses []ddov1alpha1.ResourceStatus) bool {
 	for _, s := range statuses {
 		if s.Health == ddov1alpha1.HealthProgressing || s.Health == ddov1alpha1.HealthUnknown {
@@ -628,6 +699,77 @@ func (r *DualDeploymentOperatorReconciler) SetupWithManager(mgr ctrl.Manager) er
 		For(&ddov1alpha1.DualDeploymentOperator{}).
 		Named("dualdeploymentoperator").
 		Complete(r)
+}
+
+// partitionRender classifies a render's manifests into a managed set (applied this
+// cycle) and a skipped set (drift-exempt via the skip-reconcile annotation on the live
+// object). It issues one live GET per manifest (reusing the applier's existing Get) and
+// tests the annotation with manifest.IsSkipped. A manifest whose live object is absent
+// (NotFound) or carries no "true" marker is managed.
+//
+// It returns:
+//   - managed:        manifests to sort and apply this cycle;
+//   - pruneCurrent:   managed ∪ skipped manifests, the "present this cycle" set the
+//     caller passes to prune so a skipped resource is never treated as an orphan;
+//   - skippedStatuses: ResourceStatus entries (Health=Skipped) for the skipped resources,
+//     appended to the render's status inventory by the caller, with the prior LastApplied
+//     preserved from prev where available.
+func (r *DualDeploymentOperatorReconciler) partitionRender(
+	ctx context.Context,
+	applier deliver.Applier,
+	manifests []manifest.Manifest,
+	prev []ddov1alpha1.ResourceStatus,
+) (managed, pruneCurrent []manifest.Manifest, skippedStatuses []ddov1alpha1.ResourceStatus) {
+
+	logger := log.FromContext(ctx)
+
+	prevByKey := make(map[string]ddov1alpha1.ResourceStatus, len(prev))
+	for _, rs := range prev {
+		prevByKey[deliver.StatusIdentityKey(rs)] = rs
+	}
+
+	managed = make([]manifest.Manifest, 0, len(manifests))
+	pruneCurrent = make([]manifest.Manifest, 0, len(manifests))
+	for _, m := range manifests {
+		pruneCurrent = append(pruneCurrent, m)
+
+		live, err := applier.Get(ctx, m)
+		if err != nil {
+			// NotFound (or no REST mapping) ⇒ the object does not exist ⇒ it cannot be
+			// annotated ⇒ it is managed and must be applied/created normally. Any other
+			// GET error: fail safe toward managed (reconcile normally) rather than
+			// silently exempting a resource we could not inspect.
+			if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+				logger.V(1).Info("Skip-reconcile live GET failed; treating as managed",
+					"key", deliver.ManifestIdentityKey(m), "err", err.Error())
+			}
+			managed = append(managed, m)
+			continue
+		}
+
+		if !manifest.IsSkipped(live) {
+			managed = append(managed, m)
+			continue
+		}
+
+		u := m.Unstructured
+		rs := ddov1alpha1.ResourceStatus{
+			Kind:       u.GetKind(),
+			APIVersion: u.GetAPIVersion(),
+			Namespace:  u.GetNamespace(),
+			Name:       u.GetName(),
+			Health:     ddov1alpha1.HealthSkipped,
+			Message:    "reconciliation skipped: live object carries " + manifest.SkipReconcileAnnotation + "=true",
+		}
+		// Preserve the prior LastApplied — this resource was not applied this cycle.
+		if prior, ok := prevByKey[deliver.ManifestIdentityKey(m)]; ok {
+			rs.LastApplied = prior.LastApplied
+		}
+		skippedStatuses = append(skippedStatuses, rs)
+		logger.Info("Skipping reconciliation for annotated resource",
+			"kind", rs.Kind, "namespace", rs.Namespace, "name", rs.Name)
+	}
+	return managed, pruneCurrent, skippedStatuses
 }
 
 // prune deletes resources that were in prev (last applied set) but are absent from

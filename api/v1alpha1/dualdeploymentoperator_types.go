@@ -193,7 +193,7 @@ type ResourceStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
-// +kubebuilder:validation:Enum=Healthy;Progressing;Degraded;Unknown
+// +kubebuilder:validation:Enum=Healthy;Progressing;Degraded;Unknown;Skipped
 type HealthState string
 
 const (
@@ -201,6 +201,10 @@ const (
 	HealthProgressing HealthState = "Progressing"
 	HealthDegraded    HealthState = "Degraded"
 	HealthUnknown     HealthState = "Unknown"
+	// HealthSkipped marks a resource exempted from reconciliation by the
+	// skip-reconcile annotation: not applied this cycle, retained in the
+	// status inventory, and never pruned.
+	HealthSkipped HealthState = "Skipped"
 )
 
 // +kubebuilder:object:root=true

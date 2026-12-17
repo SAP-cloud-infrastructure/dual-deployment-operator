@@ -867,6 +867,26 @@ Every reconcile (default: every 10 minutes plus event-driven), the operator re-a
 
 If a resource has been mutated externally (drift), the next reconcile re-applies the operator's version, restoring the fields the operator owns.
 
+#### 3.6.2a Drift exemption (skip-reconcile)
+
+During a production incident an operator may need to manually hotfix a managed resource (e.g. bump replicas or change an image) and have that change survive until the fix lands in the source. The `dual-deployment-operator.cc.sap/skip-reconcile: "true"` annotation on a **live cluster object** suspends drift correction for that resource for the duration of the annotation.
+
+**Trigger:** annotation on the live object — not in the rendered manifest, not in the CR spec. This matches the incident use case ("touch one object quickly") and aligns with industry practice (Argo CD `Prune=false`, Flux `reconcile: disabled`).
+
+**Three interception points** (all three must hold simultaneously):
+
+1. **Apply** — a skip-annotated resource is excluded from `applyAll`; `SSAApplier.Apply` (and its `ForceOwnership` patch) is never called. The manual change survives.
+2. **Prune** — the resource is included in `pruneCurrent` (`managed ∪ skipped`) passed to `prune`, so the prune inventory diff never treats it as an orphan. Removing it from the apply set alone would cause prune to delete it — a data-loss footgun the skip mechanism explicitly prevents.
+3. **Status** — the resource is recorded in `status.{seed,shoot}Resources` with `health: Skipped` and its prior `lastApplied` timestamp preserved (it was not applied this cycle).
+
+**Implementation:** `partitionRender` (called after render, before apply) issues one live GET per manifest via the cluster applier, tests the annotation with `manifest.IsSkipped`, and returns three sets: `managed` (applied), `pruneCurrent` (managed ∪ skipped), and `skippedStatuses` (ResourceStatus entries with Health=Skipped).
+
+**Observability:** `Ready=False / ResourcesSkipped` while any resource is skip-exempt (outranked by `Degraded`, outranks `Progressing`). A `ReconcileSkipped` Normal event is emitted on every reconcile cycle where skip-exempt resources exist, naming each resource — visible in `kubectl describe`.
+
+**Un-skip:** removing the annotation causes the next reconcile to re-include the resource in `applyAll` with `ForceOwnership`, restoring the rendered value cleanly. No ownership conflict — DDO retained SSA field ownership throughout the skip period.
+
+**CR deletion:** a skip-annotated resource is still deleted during CR teardown. Skip is drift-exemption, not lifecycle-exemption; `reconcileDelete` iterates `status.{seed,shoot}Resources` directly and deletes every owned resource regardless of annotation state.
+
 #### 3.6.3 Health tracking
 
 For each applied resource, the operator computes a `status: {Healthy | Progressing | Degraded | Unknown}` value using standard resource-type-aware heuristics:

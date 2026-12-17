@@ -190,6 +190,7 @@ The `Ready` condition always reflects the situation right now:
 | `True` | `ReconcileSuccess` | All managed resources applied and healthy |
 | `False` | `Progressing` | One or more resources still coming up |
 | `False` | `ResourcesDegraded` | One or more resources failed to apply / are unhealthy |
+| `False` | `ResourcesSkipped` | One or more resources are drift-exempt (see below) |
 | `False` | `WaitingForShootCredentials` | Shoot token/CA not yet populated by Gardener (benign bootstrap wait) |
 | `False` | `ShootApplyFailed` / `ShootUnreachable` | The shoot render could not be applied / the shoot is unreachable |
 | `False` | `Deleting` | The CR is being deleted; teardown is in progress |
@@ -211,6 +212,45 @@ kubectl annotate ddo my-operator dual-deployment-operator.cc.sap/force-delete=tr
 
 By default CRDs in the render are retained on delete; set `spec.retentionPolicy.crds: Delete`
 to remove them too.
+
+## Drift exemption (incident hotfixes)
+
+During a production incident you may need to manually patch a managed resource (e.g. bump
+replicas or change an image) and have the change **stick** until a fix lands in the source.
+By default DDO re-applies every resource on every reconcile, so a manual edit is reverted
+within 10 minutes.
+
+To suspend drift correction for a single resource, annotate it directly in the cluster:
+
+```bash
+kubectl annotate deployment/nginx \
+  dual-deployment-operator.cc.sap/skip-reconcile=true \
+  -n kube-system
+```
+
+While the annotation is present DDO will:
+- **not re-apply** the resource (your manual change survives every reconcile)
+- **not prune** it (removing it from the render would otherwise trigger deletion)
+- record it in `status.{seed,shoot}Resources` with `health: Skipped`
+- set `Ready=False / ResourcesSkipped` and emit a `ReconcileSkipped` event so the
+  suspension is visible in `kubectl describe ddo my-operator`
+
+To resume normal drift correction, remove the annotation:
+
+```bash
+kubectl annotate deployment/nginx \
+  dual-deployment-operator.cc.sap/skip-reconcile- \
+  -n kube-system
+```
+
+The next reconcile re-applies the rendered value and corrects any drift.
+
+> **Important:** skip is a temporary incident tool, not a permanent configuration
+> mechanism. A skipped resource diverges silently from source for as long as the
+> annotation is present. Remove it once the fix lands in the chart/kustomize source.
+
+CR deletion while a resource is skip-annotated still deletes that resource — skip
+suspends drift correction, not lifecycle management.
 
 ## Local development
 

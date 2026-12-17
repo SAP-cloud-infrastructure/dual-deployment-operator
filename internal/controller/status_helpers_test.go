@@ -165,6 +165,27 @@ func TestComputeConditions(t *testing.T) {
 			wantStatus: metav1.ConditionFalse,
 			wantReason: "Progressing",
 		},
+		{
+			name:       "skipped without degraded reports ResourcesSkipped",
+			seed:       []ddov1alpha1.ResourceStatus{rs(ddov1alpha1.HealthSkipped)},
+			shoot:      []ddov1alpha1.ResourceStatus{rs(ddov1alpha1.HealthHealthy)},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: "ResourcesSkipped",
+		},
+		{
+			name:       "skipped outranks progressing",
+			seed:       []ddov1alpha1.ResourceStatus{rs(ddov1alpha1.HealthSkipped)},
+			shoot:      []ddov1alpha1.ResourceStatus{rs(ddov1alpha1.HealthProgressing)},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: "ResourcesSkipped",
+		},
+		{
+			name:       "degraded outranks skipped",
+			seed:       []ddov1alpha1.ResourceStatus{rs(ddov1alpha1.HealthDegraded)},
+			shoot:      []ddov1alpha1.ResourceStatus{rs(ddov1alpha1.HealthSkipped)},
+			wantStatus: metav1.ConditionFalse,
+			wantReason: "ResourcesDegraded",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
