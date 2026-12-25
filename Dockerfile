@@ -49,7 +49,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o ma
 # CVE scanners can see and assess them (the previous distroless image copied the
 # binaries without any dpkg metadata, making them invisible to scanners —
 # PR #62 review finding).
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 WORKDIR /
 
 # Install git (+ its /bin/sh git-submodule helper) and CA certificates for HTTPS
